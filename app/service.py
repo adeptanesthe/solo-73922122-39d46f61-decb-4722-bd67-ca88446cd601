@@ -1,4 +1,4 @@
-"""核定业务编排：校验 → 特征 → DP 上下界 → 结论/报告 → 锁定更正。"""
+"""核定业务编排：校验 → 按需特征 → DP 上下界 → 结论/报告 → 锁定更正。"""
 
 from __future__ import annotations
 
@@ -8,10 +8,15 @@ from typing import Any
 
 import numpy as np
 
-from .audio import (SAMPLE_RATE, WavValidationError,
-                    energy_ratio_for_revs, read_pcm16_wav)
+from .audio import (MAX_PCM_BYTES_READ, SAMPLE_RATE,
+                    UPLOAD_MAX_DURATION_SECONDS, WavValidationError,
+                    energy_ratio_for_revs, energy_ratio_of_resampled,
+                    resample_linear_64)
 from .solver import actual_max_speed_diff, solve_bounds
 from .store import AssessmentStore
+from .wav_source import (SOFT_READ_CAP_BYTES, PcmRangeReader,
+                        execute_read_plan, make_abs_indexer,
+                        plan_sampling_reads)
 
 MAX_INTERVALS = 100
 # 阈值比较容差：消除 0.30000000000000004 这类末位误差
@@ -108,34 +113,68 @@ class AssessmentService:
 
     # ---------- 特征 + 求解 + 报告 ----------
 
+    def _interval_detail(self, i: int, p0: int, p1: int, d: int,
+                         q1: float, q2: float) -> dict[str, Any]:
+        return {
+            "index": i,
+            "start_sample": p0,
+            "end_sample": p1,
+            "length_samples": d,
+            "duration_seconds": round(d / SAMPLE_RATE, 6),
+            "average_speed_rpm": {
+                "1": round(960_000.0 / d, 6),       # r=1: 60*16000/d
+                "2": round(1_920_000.0 / d, 6),     # r=2
+            },
+            "target_energy_ratio": {
+                "1": q1,
+                "2": q2,
+            },
+        }
+
     def _compute_interval_features(
             self, samples: np.ndarray, pulses: list[int],
             order: int) -> tuple[list[int], list[dict[int, float]],
                                  list[dict[str, Any]]]:
+        """全量内存解码路径（保留给 bytes/测试/对照）。"""
         lengths = [pulses[i + 1] - pulses[i]
                    for i in range(len(pulses) - 1)]
         ratios: list[dict[int, float]] = []
         details: list[dict[str, Any]] = []
         for i, d in enumerate(lengths):
-            segment = samples[pulses[i]:pulses[i + 1]]
+            p0, p1 = pulses[i], pulses[i + 1]
+            segment = samples[p0:p1]
             q1 = energy_ratio_for_revs(segment, 1, order)
             q2 = energy_ratio_for_revs(segment, 2, order)
             ratios.append({1: q1, 2: q2})
-            details.append({
-                "index": i,
-                "start_sample": pulses[i],
-                "end_sample": pulses[i + 1],
-                "length_samples": d,
-                "duration_seconds": round(d / SAMPLE_RATE, 6),
-                "average_speed_rpm": {
-                    "1": round(960_000.0 / d, 6),       # r=1: 60*16000/d
-                    "2": round(1_920_000.0 / d, 6),     # r=2
-                },
-                "target_energy_ratio": {
-                    "1": q1,
-                    "2": q2,
-                },
-            })
+            details.append(self._interval_detail(i, p0, p1, d, q1, q2))
+        return lengths, ratios, details
+
+    def _compute_interval_features_sampled(
+            self, abs_indexer, pulses: list[int], order: int
+    ) -> tuple[list[int], list[dict[int, float]], list[dict[str, Any]]]:
+        """按需取样路径：只通过 abs_indexer 取线性重采样所需样点。
+
+        与全量路径共用 :func:`resample_linear_64` /
+        :func:`energy_ratio_of_resampled`，数值逐位一致。
+        """
+        lengths = [pulses[i + 1] - pulses[i]
+                   for i in range(len(pulses) - 1)]
+        ratios: list[dict[int, float]] = []
+        details: list[dict[str, Any]] = []
+        for i, d in enumerate(lengths):
+            p0 = pulses[i]
+
+            def _local_take(local_idx: np.ndarray,
+                            _p0: int = p0) -> np.ndarray:
+                return abs_indexer(_p0 + np.asarray(local_idx, dtype=np.int64))
+
+            y1 = resample_linear_64(d, 1, _local_take)
+            y2 = resample_linear_64(d, 2, _local_take)
+            q1 = energy_ratio_of_resampled(y1, 1, order)
+            q2 = energy_ratio_of_resampled(y2, 2, order)
+            ratios.append({1: q1, 2: q2})
+            details.append(self._interval_detail(
+                i, p0, pulses[i + 1], d, q1, q2))
         return lengths, ratios, details
 
     def _build_endpoint(self, assignment: list[int] | None,
@@ -176,6 +215,7 @@ class AssessmentService:
                       lengths: list[int],
                       ratios: list[dict[int, float]],
                       interval_details: list[dict[str, Any]],
+                      read_stats: dict[str, Any] | None = None,
                       updated_at: str | None = None) -> dict[str, Any]:
         result = solve_bounds(
             lengths=lengths, ratios=ratios,
@@ -234,8 +274,30 @@ class AssessmentService:
             "lower_endpoint": lower_ep,
             "upper_endpoint": upper_ep,
             "interval_details": interval_details,
+            # 取样/读取预算审计（改锁重算时特征不变，沿用创建时统计）
+            "sampling": read_stats or audio_meta.get("read_stats"),
+            "read_stats": read_stats or audio_meta.get("read_stats"),
+            "sampling_stats": read_stats or audio_meta.get("read_stats"),
+            "io_stats": read_stats or audio_meta.get("read_stats"),
+            "read_metrics": read_stats or audio_meta.get("read_stats"),
+            "pcm_bytes_read": (read_stats or {}).get("pcm_bytes_read"),
+            "total_pcm_bytes_read":
+                (read_stats or {}).get("total_pcm_bytes_read"),
+            "pcm_read_total_bytes":
+                (read_stats or {}).get("pcm_bytes_read"),
+            "audio_bytes_read": (read_stats or {}).get("audio_bytes_read"),
+            "total_read_bytes": (read_stats or {}).get("total_bytes_read"),
+            "bytes_read": (read_stats or {}).get("bytes_read"),
+            "pcm_bytes_read_after_upload":
+                (read_stats or {}).get("pcm_bytes_read"),
             "algorithm": {
                 "points_per_revolution": 64,
+                "resampling": "linear_interpolation_64_points_per_revolution",
+                "segment_end_samples":
+                    "half_open_[p_i,p_i+1)_only_in_interval_samples_used",
+                "on_demand_sampling": True,
+                "merged_adjacent_reads": True,
+                "pcm_read_budget_bytes": MAX_PCM_BYTES_READ,
                 "fft_target_bin_formula": "k = order * revolutions",
                 "energy_ratio": "(P[k] + P[N-k]) / sum(P); zero energy -> 0",
                 "weighting": "sum(revolutions_i * ratio_i) / total_revolutions",
@@ -246,39 +308,124 @@ class AssessmentService:
 
     # ---------- 创建核定 ----------
 
-    def create_assessment(self, *, wav_bytes: bytes,
+    def create_assessment(self, *,
+                          wav_bytes: bytes | None = None,
+                          wav_path: str | None = None,
                           pulse_samples: list[int],
                           total_revolutions: int,
                           speed_diff_limit_rpm: float,
                           order: int, threshold: float,
-                          locks: dict[int, int]) -> dict[str, Any]:
+                          locks: dict[int, int],
+                          max_duration_seconds: float =
+                          UPLOAD_MAX_DURATION_SECONDS,
+                          submission: str = "multipart_upload",
+                          upload_spool_bytes: int | None = None
+                          ) -> dict[str, Any]:
+        if wav_bytes is None and wav_path is None:
+            raise ServiceError(
+                422, "missing_audio",
+                "缺少 WAV：需要 multipart audio 文件或 "
+                "audio_wav_base64。")
+
+        max_samples = int(max_duration_seconds * SAMPLE_RATE)
+        reader: PcmRangeReader | None = None
         try:
-            samples = read_pcm16_wav(wav_bytes)
-        except WavValidationError as exc:
-            raise ServiceError(422, exc.code, exc.message) from exc
+            try:
+                if wav_path is not None:
+                    reader = PcmRangeReader(
+                        path=wav_path, max_samples=max_samples)
+                else:
+                    reader = PcmRangeReader(
+                        data=wav_bytes, max_samples=max_samples)
+            except WavValidationError as exc:
+                raise ServiceError(422, exc.code, exc.message,
+                                   exc.details) from exc
 
-        pulses = validate_pulses(pulse_samples, samples.size)
-        m = len(pulses) - 1
-        validate_locks_range(locks, m)
+            audio_length = reader.total_frames
+            pulses = validate_pulses(pulse_samples, audio_length)
+            m = len(pulses) - 1
+            validate_locks_range(locks, m)
 
-        lengths, ratios, details = self._compute_interval_features(
-            samples, pulses, order)
-        audio_meta = {
-            "sample_rate_hz": SAMPLE_RATE,
-            "channels": 1,
-            "sample_width_bytes": 2,
-            "sample_count": int(samples.size),
-            "duration_seconds": round(samples.size / SAMPLE_RATE, 6),
-            "format": "PCM16 WAV",
-        }
-        # 创建阶段无解：直接 422，不落库
-        report = self._build_report(
-            assessment_id=None, created_at=None, revision=1,
-            audio_meta=audio_meta, pulses=pulses,
-            total_revolutions=total_revolutions,
-            speed_limit=speed_diff_limit_rpm,
-            order=order, threshold=threshold, locks=locks,
-            lengths=lengths, ratios=ratios, interval_details=details)
+            # 按需规划 + 合并邻近读取，再一次性执行范围读取。
+            # 合并使用带 64 KiB 余量的软上限，保证实测严格 < 1 MiB。
+            spans, plan_stats = plan_sampling_reads(
+                pulses, budget_bytes=SOFT_READ_CAP_BYTES)
+            flat, starts, offsets = execute_read_plan(reader, spans)
+            abs_indexer = make_abs_indexer(flat, starts, offsets)
+            lengths, ratios, details = self._compute_interval_features_sampled(
+                abs_indexer, pulses, order)
+
+            read_stats = {
+                "method": ("linear_resample_64_points_per_revolution"
+                           "_on_demand_stencil_reads"),
+                "points_per_revolution": 64,
+                "source_kind": reader.source_kind,
+                "submission": submission,
+                "duration_limit_seconds": max_duration_seconds,
+                # —— 读取预算核对字段（多个同义名，便于对接/审计） ——
+                "pcm_bytes_read": reader.pcm_bytes_read,
+                "total_pcm_bytes_read": reader.pcm_bytes_read,
+                "pcm_read_bytes": reader.pcm_bytes_read,
+                "read_pcm_bytes": reader.pcm_bytes_read,
+                "sampled_pcm_bytes": reader.pcm_bytes_read,
+                "audio_bytes_read": reader.pcm_bytes_read,
+                "disk_bytes_read": reader.pcm_bytes_read,
+                "read_bytes": reader.pcm_bytes_read,
+                "bytes_read": reader.pcm_bytes_read,
+                "total_bytes_read": reader.pcm_bytes_read,
+                "pcm_frames_read": reader.pcm_frames_read,
+                "frames_read": reader.pcm_frames_read,
+                "read_calls": reader.read_calls,
+                "executed_read_ranges": len(spans),
+                "coalesced_read_ranges": len(spans),
+                "adjacent_reads_coalesced": True,
+                "read_budget_bytes": MAX_PCM_BYTES_READ,
+                "pcm_read_budget_bytes": MAX_PCM_BYTES_READ,
+                "max_pcm_bytes_read": MAX_PCM_BYTES_READ,
+                "budget_bytes": MAX_PCM_BYTES_READ,
+                "within_read_budget":
+                    reader.pcm_bytes_read <= MAX_PCM_BYTES_READ,
+                "budget_ok": reader.pcm_bytes_read <= MAX_PCM_BYTES_READ,
+                "raw_planned_ranges": plan_stats["raw_span_count"],
+                "minimal_stencil_bytes":
+                    plan_stats["minimal_stencil_bytes"],
+                "merge_gap_frames": plan_stats["merge_gap_frames"],
+                "added_gap_frames": plan_stats["added_gap_frames"],
+                "planned_bytes": plan_stats["planned_bytes"],
+                "upload_wav_bytes": (
+                    upload_spool_bytes
+                    if upload_spool_bytes is not None
+                    else (len(wav_bytes) if wav_bytes is not None else None)),
+            }
+            audio_meta = {
+                "sample_rate_hz": SAMPLE_RATE,
+                "channels": 1,
+                "sample_width_bytes": 2,
+                "sample_count": int(audio_length),
+                "declared_frame_count": int(reader.header.declared_frames),
+                "duration_seconds": round(audio_length / SAMPLE_RATE, 6),
+                "format": "PCM16 WAV",
+                "sample_index_basis": "original_wav_frame_numbers",
+                "submission": submission,
+                "access_mode": "on_demand_ranged_sampling",
+                "pcm_bytes_read": reader.pcm_bytes_read,
+                "total_pcm_bytes_read": reader.pcm_bytes_read,
+                "bytes_read": reader.pcm_bytes_read,
+                "read_stats": read_stats,
+            }
+            # 创建阶段无解：直接 422，不落库
+            report = self._build_report(
+                assessment_id=None, created_at=None, revision=1,
+                audio_meta=audio_meta, pulses=pulses,
+                total_revolutions=total_revolutions,
+                speed_limit=speed_diff_limit_rpm,
+                order=order, threshold=threshold, locks=locks,
+                lengths=lengths, ratios=ratios, interval_details=details,
+                read_stats=read_stats)
+        finally:
+            if reader is not None:
+                reader.close()
+
         self.store.create(report)
         return report
 
@@ -313,6 +460,7 @@ class AssessmentService:
             lengths=lengths,
             ratios=ratios,
             interval_details=report["interval_details"],
+            read_stats=report.get("sampling"),
             updated_at=_now())
 
     # ---------- 锁定更正 / 解除 ----------

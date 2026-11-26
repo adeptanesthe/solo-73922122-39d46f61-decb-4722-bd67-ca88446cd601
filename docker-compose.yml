@@ -10,6 +10,8 @@ services:
     environment:
       # 容器内报告 JSON 持久化目录（对应下方命名卷）
       DATA_DIR: /data
+      # 上传 WAV 的磁盘暂存目录（核定完成即删除临时文件）
+      UPLOAD_STAGING_DIR: /data/staging
     volumes:
       - assess-data:/data
     restart: unless-stopped

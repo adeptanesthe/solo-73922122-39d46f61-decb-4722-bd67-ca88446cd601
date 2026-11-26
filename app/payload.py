@@ -68,7 +68,9 @@ class LockSpec(BaseModel):
 class AssessmentJsonRequest(BaseModel):
     """JSON 核定请求；WAV 以 base64（可带 data: URL 前缀）放入。"""
 
-    audio_wav_base64: str = Field(description="16kHz/单声道/PCM16 WAV 的 base64")
+    audio_wav_base64: str = Field(
+        description="16kHz/单声道/PCM16 WAV 的 base64；JSON 建单限 10 秒，"
+                    "更长录音请改用 multipart 上传（至多 20 分钟）")
     pulse_samples: list[int] = Field(description="脉冲采样点序号，至少 2 个")
     total_revolutions: int = Field(ge=1, description="控制器总转数 R")
     speed_diff_limit_rpm: float = Field(

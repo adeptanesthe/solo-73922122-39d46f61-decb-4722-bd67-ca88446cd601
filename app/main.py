@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
 from typing import Any
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -16,7 +19,8 @@ from fastapi.responses import JSONResponse
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from . import __version__
-from .config import DATA_DIR
+from .audio import BASE64_MAX_DURATION_SECONDS, UPLOAD_MAX_DURATION_SECONDS
+from .config import DATA_DIR, resolve_staging_dir
 from .payload import (AUDIO_FILE_PARTS, AssessmentJsonRequest,
                       LockUpdateRequest, PayloadError, coerce_jsonish,
                       decode_audio_b64, normalize_request, parse_locks)
@@ -24,22 +28,34 @@ from .service import AssessmentService, ServiceError
 from .store import AssessmentStore
 
 
-def create_app(data_dir: str | None = None) -> FastAPI:
+def create_app(data_dir: str | None = None,
+               staging_dir: str | None = None) -> FastAPI:
     app = FastAPI(
         title="试车检修异响阶次核定 API",
         description=(
-            "判断异响是否值得按指定阶次排查。接收 ≤10 秒 16kHz 单声道 "
-            "PCM16 WAV、脉冲采样点、控制器总转数、相邻间隔平均转速差上限、"
-            "待查阶次(1~8)与判定阈值；用每转 64 点重采样 + FFT 求各间隔"
-            "目标阶次能量占比，并以动态规划求可行转法下的得分上下界及两端"
-            "对应的漏脉冲间隔。支持人工锁定与锁定更正审计。"),
+            "判断异响是否值得按指定阶次排查。multipart 上传接收至多 20 分钟 "
+            "16kHz 单声道 PCM16 WAV（暂存磁盘、按需取样，读取 PCM ≤1MiB）；"
+            "JSON/base64 建单限 10 秒。另需脉冲原始样点号、控制器总转数、"
+            "相邻间隔平均转速差上限、待查阶次(1~8)与判定阈值；用每转 64 点"
+            "线性重采样 + FFT 求各间隔目标阶次能量占比，并以动态规划求可行"
+            "转法下的得分上下界及两端对应的漏脉冲间隔。支持人工锁定与锁定"
+            "更正审计。"),
         version=__version__,
     )
 
-    store = AssessmentStore(data_dir or DATA_DIR)
+    effective_data_dir = data_dir or DATA_DIR
+    store = AssessmentStore(effective_data_dir)
     service = AssessmentService(store)
     app.state.store = store
     app.state.service = service
+
+    upload_staging_dir = staging_dir or resolve_staging_dir(effective_data_dir)
+    try:
+        os.makedirs(upload_staging_dir, exist_ok=True)
+    except OSError:
+        # 配置目录不可写时退回系统临时目录
+        upload_staging_dir = tempfile.gettempdir()
+    app.state.staging_dir = upload_staging_dir
 
     # ---------- 统一错误体 ----------
 
@@ -48,7 +64,10 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         detail = {"code": exc.code, "message": exc.message, **exc.details}
         return JSONResponse(
             status_code=exc.status_code,
-            content={"code": exc.code, "message": exc.message,
+            content={"code": exc.code,
+                     "error_code": exc.code,
+                     "reason_code": exc.code,
+                     "message": exc.message,
                      "detail": detail})
 
     @app.exception_handler(PayloadError)
@@ -102,8 +121,46 @@ def create_app(data_dir: str | None = None) -> FastAPI:
             hasattr(value, "read") and hasattr(value, "filename")
             and callable(getattr(value, "read", None)))
 
-    def _create(audio_bytes: bytes | None, raw: dict[str, Any]) -> dict[str, Any]:
+    def _stage_upload_to_disk(upload: Any) -> tuple[str, int]:
+        """把 multipart 文件分块暂存到磁盘，返回 (临时路径, WAV 字节数)。"""
+        src = getattr(upload, "file", None)
+        if src is None or not hasattr(src, "read"):
+            src = upload
+        try:
+            src.seek(0)
+        except (OSError, AttributeError, ValueError):
+            pass
+        fd, tmp_path = tempfile.mkstemp(
+            prefix="assessment-upload-", suffix=".wav",
+            dir=upload_staging_dir)
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(src, out, length=1024 * 1024)
+                size = out.tell()
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        return tmp_path, int(size)
+
+    def _create(raw: dict[str, Any], *,
+                audio_bytes: bytes | None = None,
+                audio_path: str | None = None,
+                upload_spool_bytes: int | None = None,
+                submission: str = "json_base64") -> dict[str, Any]:
         canonical = normalize_request(raw)
+        if audio_path is not None:
+            # multipart 上传：磁盘暂存 + 20 分钟上限 + 按需取样
+            return service.create_assessment(
+                wav_path=audio_path,
+                submission="multipart_upload",
+                max_duration_seconds=UPLOAD_MAX_DURATION_SECONDS,
+                upload_spool_bytes=upload_spool_bytes,
+                **canonical)
+
         if not audio_bytes:
             b64 = raw.get("audio_wav_base64")
             if b64 is None:
@@ -117,7 +174,14 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                     "缺少 WAV：multipart 请上传 audio 文件，"
                     "JSON 请提供 audio_wav_base64。")
             audio_bytes = decode_audio_b64(b64)
-        return service.create_assessment(wav_bytes=audio_bytes, **canonical)
+        # JSON/base64 建单：维持 10 秒上限；bytes 同样走按需取数，
+        # 10 秒 PCM 全量也仅 320 KB，满足 1 MiB 读取预算。
+        return service.create_assessment(
+            wav_bytes=audio_bytes,
+            submission=submission,
+            max_duration_seconds=BASE64_MAX_DURATION_SECONDS,
+            upload_spool_bytes=upload_spool_bytes or len(audio_bytes),
+            **canonical)
 
     # ----- 统一入口：按 Content-Type 自适应 -----
 
@@ -132,20 +196,20 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                                    f"请求体不是合法 JSON：{exc}") from exc
             if not isinstance(body, dict):
                 raise PayloadError("invalid_json", "JSON 顶层必须是对象。")
-            return _create(None, body)
+            return _create(body)
 
         if ("multipart/form-data" in content_type
                 or "application/x-www-form-urlencoded" in content_type):
             form = await request.form()
             raw: dict[str, Any] = {}
-            audio_bytes: bytes | None = None
+            upload_candidate: Any = None
             for key, value in form.multi_items():
                 if _is_upload(value):
-                    if audio_bytes is None and (
+                    if upload_candidate is None and (
                             key in AUDIO_FILE_PARTS
                             or (getattr(value, "content_type", "") or "").startswith("audio")
                             or (getattr(value, "filename", "") or "").lower().endswith(".wav")):
-                        audio_bytes = await value.read()
+                        upload_candidate = value
                     continue
                 # 同名字段多次出现时保留为列表
                 if key in raw:
@@ -156,13 +220,42 @@ def create_app(data_dir: str | None = None) -> FastAPI:
                         raw[key] = [existing, value]
                 else:
                     raw[key] = value
-            if audio_bytes is None:
+            if upload_candidate is None:
                 for part in AUDIO_FILE_PARTS:
                     upload = form.get(part)
                     if _is_upload(upload):
-                        audio_bytes = await upload.read()
+                        upload_candidate = upload
                         break
-            return _create(audio_bytes, raw)
+
+            tmp_path: str | None = None
+            audio_bytes: bytes | None = None
+            try:
+                if upload_candidate is not None:
+                    try:
+                        tmp_path, spool_size = _stage_upload_to_disk(
+                            upload_candidate)
+                    except OSError:
+                        # 磁盘暂存不可用时退回内存读取（功能不中断）
+                        tmp_path = None
+                        try:
+                            await upload_candidate.seek(0)
+                        except (OSError, AttributeError, TypeError):
+                            pass
+                        audio_bytes = await upload_candidate.read()
+                if tmp_path is not None:
+                    return _create(raw, audio_path=tmp_path,
+                                   upload_spool_bytes=spool_size)
+                if audio_bytes is not None:
+                    return _create(raw, audio_bytes=audio_bytes,
+                                   submission="multipart_memory_fallback")
+                # 没有文件部分：_create 会尝试 base64 字段或报 missing_audio
+                return _create(raw)
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
         raise ServiceError(
             415, "unsupported_media_type",
@@ -174,21 +267,20 @@ def create_app(data_dir: str | None = None) -> FastAPI:
     @router.post("/assessments/json", status_code=201)
     async def create_assessment_json(payload: AssessmentJsonRequest):
         raw = payload.model_dump()
-        return _create(None, raw)
+        return _create(raw)
 
     # ----- 带 OpenAPI schema 的 multipart 入口 -----
 
     @router.post("/assessments/upload", status_code=201)
     async def create_assessment_upload(
-            audio: UploadFile = File(..., description="16kHz/单声道/PCM16 WAV"),
-            pulse_samples: str = Form(..., description="脉冲采样点 JSON 数组"),
+            audio: UploadFile = File(..., description="至多20分钟 16kHz/单声道/PCM16 WAV"),
+            pulse_samples: str = Form(..., description="原始脉冲样点号 JSON 数组"),
             total_revolutions: int = Form(...),
             speed_diff_limit_rpm: float = Form(...),
             order: int = Form(..., ge=1, le=8),
             threshold: float = Form(..., ge=0, le=1),
             locks: str | None = Form(None),
             speed_diff_unit: str | None = Form("rpm")):
-        audio_bytes = await audio.read()
         raw = {
             "pulse_samples": coerce_jsonish(pulse_samples, "pulse_samples"),
             "total_revolutions": total_revolutions,
@@ -199,7 +291,29 @@ def create_app(data_dir: str | None = None) -> FastAPI:
         }
         if locks:
             raw["locks"] = coerce_jsonish(locks, "locks")
-        return _create(audio_bytes, raw)
+
+        tmp_path: str | None = None
+        audio_bytes: bytes | None = None
+        try:
+            tmp_path, spool_size = _stage_upload_to_disk(audio)
+        except OSError:
+            tmp_path = None
+            await audio.seek(0)
+            audio_bytes = await audio.read()
+
+        try:
+            if tmp_path is not None:
+                return _create(raw, audio_path=tmp_path,
+                               upload_spool_bytes=spool_size)
+            return _create(raw, audio_bytes=audio_bytes,
+                           submission="multipart_memory_fallback")
+        finally:
+            # _create 返回（或抛错）后读取器已关闭，可立即删除暂存文件。
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     # ----- 查询 -----
 

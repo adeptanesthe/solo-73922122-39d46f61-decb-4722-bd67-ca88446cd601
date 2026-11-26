@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# 一键自测：依赖 -> 60 项 pytest（含 40 组暴力枚举对照）-> 真实 uvicorn + curl 全流程。
+# 一键自测：依赖 -> 91 项 pytest（含 40 组暴力枚举对照、长录音按需取数对拍）
+#          -> 真实 uvicorn + curl 全流程（九步 + 长录音尾段/截断拒绝）。
 # 用法：bash selftest.sh
+#   SKIP_LONG_DEMO=1  跳过 20 分钟长录音演示（约少写 37 MiB 临时 WAV）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,6 +47,13 @@ done
 
 echo ">> 运行 curl API 全流程"
 PYTHON_BIN="$PY" bash examples/api_examples.sh "http://127.0.0.1:$PORT" 2>&1 | tee "$LOG"
+
+if [ "${SKIP_LONG_DEMO:-0}" != "1" ]; then
+  LONG_LOG="selftest_long_demo.log"
+  echo ">> 运行长录音尾段建单 + 截断拒绝演示（完整 20 分钟 WAV）"
+  PYTHON_BIN="$PY" bash examples/long_tail_examples.sh \
+    "http://127.0.0.1:$PORT" 2>&1 | tee "$LONG_LOG"
+fi
 
 echo
 echo ">> 自测完成：pytest 全部通过，curl 流程见 $LOG"

@@ -189,7 +189,6 @@ def test_bad_wav_formats(client):
         (b"not a wav file at all", "wav_unreadable"),
         (make_wav(np.zeros(16000), channels=2), "wav_not_mono"),
         (make_wav(np.zeros(8000), sample_rate=8000), "wav_bad_sample_rate"),
-        (make_wav(np.zeros(160001)), "wav_too_long"),
     ]
     for data, code in cases:
         r = client.post(
@@ -200,6 +199,27 @@ def test_bad_wav_formats(client):
                   "threshold": "0.2"})
         assert r.status_code == 422, (code, r.status_code, r.text)
         assert r.json()["code"] == code
+
+
+def test_base64_limited_to_10_seconds_but_upload_longer_ok(client):
+    """新口径：base64 建单限 10s；multipart 上传放宽到 20min。"""
+    # 160001 帧 ≈ 10.00006s：base64 拒绝，错误码沿用 wav_too_long
+    wav10 = make_wav(np.zeros(160001))
+    r = client.post("/api/v1/assessments/json", json={
+        "audio_wav_base64": base64.b64encode(wav10).decode(),
+        "pulse_samples": [0, 100], "total_revolutions": 1,
+        "speed_diff_limit_rpm": 100, "order": 1, "threshold": 0.2})
+    assert r.status_code == 422
+    assert r.json()["code"] == "wav_too_long"
+
+    # 同样的音频走 multipart：远低于 20min 上限，应成功
+    r = client.post("/api/v1/assessments",
+                    files={"audio": ("x.wav", wav10, "audio/wav")},
+                    data={"pulse_samples": "[0,100]",
+                          "total_revolutions": "1",
+                          "speed_diff_limit_rpm": "100", "order": "1",
+                          "threshold": "0.2"})
+    assert r.status_code == 201, r.text
 
 
 def test_pulse_validation(client):

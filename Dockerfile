@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY examples ./examples
 
-RUN mkdir -p /data && useradd --create-home --uid 10001 appuser \
+RUN mkdir -p /data/staging && useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /data /app
 USER appuser
 
